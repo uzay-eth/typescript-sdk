@@ -3175,6 +3175,81 @@ describe('OAuth Authorization', () => {
         });
         const refreshRequestBody = () => String(mockFetch.mock.calls.find(call => call[0].toString().includes('/token'))![1].body);
 
+        describe('token response without scope (RFC 6749 §5.1)', () => {
+            const serverUrl = 'https://api.example.com/mcp-server';
+            const respondWithScope = (scope?: string) =>
+                mockDiscoveryWithTokenEndpoint(() => ({
+                    ok: true,
+                    status: 200,
+                    json: async () => ({ access_token: 'a', token_type: 'Bearer', ...(scope !== undefined && { scope }) })
+                }));
+            const savedScope = () => (mockProvider.saveTokens as Mock).mock.calls.at(-1)![0].scope;
+            const withDiscoveryState = (discovery?: OAuthDiscoveryState) => {
+                const saveDiscoveryState = vi.fn((state: OAuthDiscoveryState) => void (discovery = state));
+                return { ...mockProvider, saveDiscoveryState, discoveryState: () => discovery };
+            };
+            const signIn = async (provider: OAuthClientProvider, redirectScope?: string, callbackScope?: string) => {
+                await expect(auth(provider, { serverUrl, scope: redirectScope })).resolves.toBe('REDIRECT');
+                await expect(auth(provider, { serverUrl, scope: callbackScope, authorizationCode: 'code' })).resolves.toBe('AUTHORIZED');
+            };
+
+            beforeEach(() => {
+                (mockProvider.clientInformation as Mock).mockResolvedValue({ client_id: 'test-client' });
+                (mockProvider.tokens as Mock).mockResolvedValue(undefined);
+                (mockProvider.codeVerifier as Mock).mockResolvedValue('verifier');
+            });
+
+            it.each([undefined, '', '  '])('saves the scope the redirect asked for when the response has %j', async scope => {
+                respondWithScope(scope);
+                const provider = withDiscoveryState();
+                await signIn(provider, 'read write');
+                expect(savedScope()).toBe('read write');
+                expect(provider.saveDiscoveryState).toHaveBeenCalledOnce();
+            });
+
+            it('saves the scope of the latest redirect, also when cached discovery state is completed on the callback', async () => {
+                respondWithScope();
+                const provider = withDiscoveryState({ authorizationServerUrl: 'https://auth.example.com' });
+                await signIn(provider, 'read');
+                await signIn(provider, 'read write');
+                expect(savedScope()).toBe('read write');
+
+                const incomplete = withDiscoveryState({ authorizationServerUrl: 'https://auth.example.com', requestedScope: 'read' });
+                await auth(incomplete, { serverUrl, authorizationCode: 'code' });
+                expect(savedScope()).toBe('read');
+                expect(incomplete.discoveryState()?.requestedScope).toBe('read');
+            });
+
+            it('keeps the scope the response names, and saves none when none was requested', async () => {
+                respondWithScope('read');
+                await signIn(withDiscoveryState(), 'read write');
+                expect(savedScope()).toBe('read');
+
+                respondWithScope();
+                await signIn(withDiscoveryState());
+                expect(savedScope()).toBeUndefined();
+            });
+
+            it('without saveDiscoveryState(), knows only the scope passed on the callback', async () => {
+                respondWithScope();
+                await signIn(mockProvider, 'read write', 'read write');
+                expect(savedScope()).toBe('read write');
+                await signIn(mockProvider, 'read write');
+                expect(savedScope()).toBeUndefined();
+            });
+
+            it('saves the scope a non-interactive token request really sent', async () => {
+                respondWithScope();
+                const provider = { ...mockProvider, redirectUrl: undefined };
+                const request = new URLSearchParams({ grant_type: 'client_credentials', scope: 'read' });
+                await auth({ ...provider, prepareTokenRequest: () => request }, { serverUrl, scope: 'read write' });
+                expect(savedScope()).toBe('read');
+                request.delete('scope');
+                await auth({ ...provider, prepareTokenRequest: () => request }, { serverUrl, scope: 'read write' });
+                expect(savedScope()).toBeUndefined();
+            });
+        });
+
         it('sends no scope on refresh by default, even when the stored tokens record one', async () => {
             mockDiscoveryWithTokenEndpoint(refreshedWithoutScope);
             (mockProvider.clientInformation as Mock).mockResolvedValue({ client_id: 'test-client' });

@@ -520,7 +520,10 @@ export interface OAuthClientProvider {
      * This state can also be provided out-of-band (e.g., from a previous session or
      * external configuration) to bootstrap the OAuth flow without discovery.
      *
-     * Called by {@linkcode auth} after successful discovery.
+     * Called by {@linkcode auth} after successful discovery, and before a redirect that asks for
+     * another scope than the saved state names. Save the whole object, `requestedScope` included:
+     * it becomes the granted scope when the token response has no `scope` (RFC 6749 §5.1).
+     * A provider without this method can lose that scope, and a later step-up then asks for less.
      *
      * MUST persist with the same durability as `codeVerifier` (survives the redirect
      * round-trip).
@@ -557,6 +560,8 @@ export interface OAuthClientProvider {
 export interface OAuthDiscoveryState extends OAuthServerInfo {
     /** The URL at which the protected resource metadata was found, if available. */
     resourceMetadataUrl?: string;
+    /** The scope the authorization request asks for; `undefined` when it carries none. */
+    requestedScope?: string;
 }
 
 export type AuthResult = 'AUTHORIZED' | 'REDIRECT';
@@ -1164,6 +1169,11 @@ export function determineScope(options: {
     return effectiveScope;
 }
 
+/** RFC 6749 §5.1: a token response without `scope` granted the scope that was requested. */
+function withGrantedScope(tokens: OAuthTokens, requestedScope: string | null | undefined): OAuthTokens {
+    return tokens.scope?.trim() || !requestedScope?.trim() ? tokens : { ...tokens, scope: requestedScope };
+}
+
 async function authInternal(
     provider: OAuthClientProvider,
     {
@@ -1232,7 +1242,8 @@ async function authInternal(
                 authorizationServerUrl: String(authorizationServerUrl),
                 resourceMetadataUrl: effectiveResourceMetadataUrl?.toString(),
                 resourceMetadata,
-                authorizationServerMetadata: metadata
+                authorizationServerMetadata: metadata,
+                requestedScope: cachedState.requestedScope
             });
         }
     } else {
@@ -1298,8 +1309,16 @@ async function authInternal(
         }
     }
 
+    // Scope selection used consistently for DCR and the authorization request.
+    const resolvedScope = determineScope({
+        requestedScope: scope,
+        resourceMetadata,
+        authServerMetadata: metadata,
+        clientMetadata: provider.clientMetadata
+    });
+
     if (freshDiscoveryState) {
-        await provider.saveDiscoveryState?.(freshDiscoveryState);
+        await provider.saveDiscoveryState?.({ ...freshDiscoveryState, requestedScope: resolvedScope });
     }
 
     // Send the metadata's resource indicator verbatim: `selectResourceURL` returns a parsed
@@ -1314,14 +1333,6 @@ async function authInternal(
     if (resource) {
         await provider.saveResourceUrl?.(resourceIndicatorToString(resource));
     }
-
-    // Scope selection used consistently for DCR and the authorization request.
-    const resolvedScope = determineScope({
-        requestedScope: scope,
-        resourceMetadata,
-        authServerMetadata: metadata,
-        clientMetadata: provider.clientMetadata
-    });
 
     // Handle client registration if needed. SEP-2352: a stored credential whose `issuer`
     // stamp names a different authorization server reads back as `undefined`, so the flow
@@ -1408,7 +1419,9 @@ async function authInternal(
             fetchFn
         });
 
-        await provider.saveTokens({ ...tokens, issuer }, infoCtx);
+        // Not `resolvedScope`: on the callback leg that can be a guess from `scopes_supported`.
+        const requestedScope = authorizationCode === undefined ? undefined : (cachedState?.requestedScope ?? scope);
+        await provider.saveTokens({ ...withGrantedScope(tokens, requestedScope), issuer }, infoCtx);
         return 'AUTHORIZED';
     }
 
@@ -1489,6 +1502,15 @@ async function authInternal(
     });
 
     await provider.saveCodeVerifier(codeVerifier);
+    if (!freshDiscoveryState && cachedState?.requestedScope !== resolvedScope) {
+        await provider.saveDiscoveryState?.({
+            authorizationServerUrl: String(authorizationServerUrl),
+            resourceMetadataUrl: effectiveResourceMetadataUrl?.toString(),
+            resourceMetadata,
+            authorizationServerMetadata: metadata,
+            requestedScope: resolvedScope
+        });
+    }
     await provider.redirectToAuthorization(authorizationUrl);
     return 'REDIRECT';
 }
@@ -2551,7 +2573,7 @@ export async function fetchToken(
     // A provider may fill in its client information while the request is prepared.
     clientInformation ??= await readClientInformation();
 
-    return executeTokenRequest(authorizationServerUrl, {
+    const tokens = await executeTokenRequest(authorizationServerUrl, {
         metadata,
         tokenRequestParams,
         clientInformation,
@@ -2560,6 +2582,7 @@ export async function fetchToken(
         dpop: await provider.dpop?.(),
         fetchFn
     });
+    return withGrantedScope(tokens, tokenRequestParams.get('scope'));
 }
 
 /**
